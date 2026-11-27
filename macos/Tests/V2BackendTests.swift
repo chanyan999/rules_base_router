@@ -70,5 +70,15 @@ enum V2BackendTests {
         let data = Data(#"{"loaded":true,"running":false,"pid":0,"detail":"loaded"}"#.utf8)
         let status = try JSONDecoder().decode(V2ServiceStatus.self, from: data)
         assert(status.loaded && !status.running && status.foreground_unknown == nil)
+        assert(status.hasBackgroundServiceLoaded)
+
+        let stopped = try JSONDecoder().decode(V2ServiceStatus.self, from: Data(#"{"loaded":false,"running":false,"pid":0,"detail":"stopped"}"#.utf8))
+        assert(!stopped.hasBackgroundServiceLoaded)
+
+        let foreground = try JSONDecoder().decode(V2ServiceStatus.self, from: Data(#"{"loaded":true,"running":true,"pid":77,"detail":"running (foreground)"}"#.utf8))
+        assert(!foreground.hasBackgroundServiceLoaded)
+
+        let unknownForeground = try JSONDecoder().decode(V2ServiceStatus.self, from: Data(#"{"loaded":false,"running":false,"pid":0,"detail":"background stopped","foreground_unknown":true}"#.utf8))
+        assert(!unknownForeground.hasBackgroundServiceLoaded)
     }
 }

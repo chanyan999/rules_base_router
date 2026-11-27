@@ -32,7 +32,7 @@ The root helper snapshots the controller and engine under `/private/var/db/route
 
 Requests are bound to the app's UID, exact PID and process start time. The app checks the server's root identity before transmitting configuration. Commands are limited to ping, status, up, reload, down, logs and close; the protocol does not accept arbitrary shell commands, engine paths or raw sing-box configuration.
 
-An initial ping must complete within 15 seconds. Requests and responses are bounded, and profile contents are staged as root-only temporary files. Closing the session or losing the owner process removes the helper and its temporary state after any in-flight transaction completes. An app crash is detected through owner-process checks; forcibly killing the helper or power loss can leave stale files, which are not reusable authorization sessions.
+An initial ping must complete within 15 seconds. Requests and responses are bounded, and profile contents are staged as root-only temporary files. Closing the session removes the helper and its temporary state after any in-flight transaction completes; if an initialized owner process exits unexpectedly without closing the session, the helper also stops any loaded VPN service before removing temporary state. Forcibly killing the helper itself or power loss can leave stale files, which are not reusable authorization sessions.
 
 ## Background VPN service
 
@@ -47,7 +47,7 @@ The VPN service is separate from the app session:
 
 The manager uses an operation lock, validates a candidate before stopping the old service, and copies executables into protected storage. Failed replacement startup triggers an attempt to restore the previous configuration, executable and service. Reload is disruptive to active connections.
 
-Closing the app does not stop this service. Disconnect unregisters the service and removes generated private-key configuration. Imported profiles remain available for future connections.
+Closing the settings window does not stop this service. Quitting the app or selecting Disconnect unregisters the service and removes generated private-key configuration. Imported profiles remain available for future connections.
 
 ## Original components
 

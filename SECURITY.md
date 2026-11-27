@@ -6,7 +6,7 @@ RouteBar is a local macOS routing application. The source has automated security
 
 Administrator authorization starts a helper for one exact app process. It is not a stored password, a sudoers exception or a permanently reusable authorization token. The app checks the helper's root socket identity before sending configuration; the helper checks the client's UID, PID and start time. Requests use a fixed command set and a bounded schema.
 
-Helper/controller/engine snapshots reside in protected storage under `/private/var/db`. The helper receives profile contents, creates its own private temporary files, and does not read client-selected profile paths as root. Closing the app removes the session after any in-flight operation completes; the independent launchd VPN service can remain active.
+Helper/controller/engine snapshots reside in protected storage under `/private/var/db`. The helper receives profile contents, creates its own private temporary files, and does not read client-selected profile paths as root. Quitting the app stops any active background VPN service and removes the session after any in-flight operation completes; if an initialized app process exits unexpectedly, the helper also stops any loaded VPN service before removing the session.
 
 These checks do not protect a user who authorizes an already modified application, against a compromised root account, or against arbitrary code already executing inside the authorized app process.
 
@@ -14,7 +14,7 @@ These checks do not protect a user who authorizes an already modified applicatio
 
 - Newly imported WireGuard profiles use the login Keychain; imported configuration can retain local file references.
 - Active generated engine configuration contains private keys and is stored in the root-only runtime directory.
-- Disconnect removes generated private-key configuration. Quitting the app alone does not disconnect or remove the active service configuration.
+- Disconnect and app quit remove generated private-key configuration.
 - Service logs can contain process names and destinations. They are private local files, but should still be reviewed and sanitized before sharing.
 - Git excludes real profiles, local configuration, keys, logs and generated files. Test key material is synthetic and cannot authenticate to a real VPN service.
 

@@ -36,9 +36,9 @@ The build downloads the pinned sing-box release over HTTPS, verifies its SHA-256
 3. Add applications or websites to the **Whitelist**, choose an exit, and arrange rules in priority order.
 4. Stop any other VPN before connecting RouteBar.
 5. Edit rules as needed and select **Apply changes** to update an active connection. Applying changes restarts the service and interrupts existing connections.
-6. Select **Disconnect** to stop the service and remove its generated private-key configuration.
+6. Select **Disconnect** or quit RouteBar to stop the service and remove its generated private-key configuration.
 
-Canceling authorization still allows whitelist editing; an explicit authorization button lets you retry. Closing the window leaves the menu bar app running. Fully quitting the app ends its authorization session, while an already running VPN continues independently. The VPN service also loads at system startup until disconnected. macOS may reuse recent OS authentication when a new app session requests authorization; RouteBar does not store your password.
+Canceling authorization still allows whitelist editing; an explicit authorization button lets you retry. Closing the window leaves the menu bar app and active connection running. Fully quitting the app automatically disconnects the VPN and ends its authorization session. macOS may reuse recent OS authentication when a new app session requests authorization; RouteBar does not store your password.
 
 ## Routing behavior
 

@@ -44,7 +44,7 @@ final class AppModel: ObservableObject {
         vpn.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &cancellables)
     }
 
-    var editingLocked: Bool { isBusy || vpn.isPreparing }
+    var editingLocked: Bool { isBusy || vpn.isPreparing || vpn.isTerminating }
     var canConnect: Bool {
         guard !editingLocked, vpn.backendAvailable, vpn.hasAuthorization, !vpn.isActive, vpn.status != .unknown else { return false }
         let selected = Set(document.rules.filter(\.enabled).map(\.via) + [document.defaultVia])

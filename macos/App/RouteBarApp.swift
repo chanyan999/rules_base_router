@@ -31,12 +31,71 @@ final class RouteBarAppDelegate: NSObject, NSApplicationDelegate {
         guard !endingSession else { return .terminateLater }
         endingSession = true
         Task {
-            await SessionAuthorization.shared.endSession()
-            sender.reply(toApplicationShouldTerminate: true)
+            let shouldTerminate = await terminateWithVPNDisconnect()
+            if shouldTerminate {
+                await SessionAuthorization.shared.endSession()
+            } else {
+                model.vpn.resumeAfterCancelledTermination()
+                endingSession = false
+            }
+            sender.reply(toApplicationShouldTerminate: shouldTerminate)
         }
         return .terminateLater
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    private func terminateWithVPNDisconnect() async -> Bool {
+        switch await model.vpn.prepareForTermination() {
+        case .readyToTerminate:
+            return true
+        case .requiresAuthorization:
+            return await promptUnauthorizedTermination(detail: nil)
+        case .failed(let message):
+            if !model.vpn.hasAuthorization && model.vpn.backendAvailable {
+                return await promptUnauthorizedTermination(detail: message)
+            }
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "未能自動中斷 VPN 連線"
+            alert.informativeText = "\(message)\n\n如果直接結束，背景分流服務可能會繼續運行。"
+            alert.addButton(withTitle: "取消")
+            alert.addButton(withTitle: "直接結束")
+            NSApp.activate(ignoringOtherApps: true)
+            return alert.runModal() == .alertSecondButtonReturn
+        }
+    }
+
+    private func promptUnauthorizedTermination(detail: String?) async -> Bool {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "退出前需要授權以中斷 VPN"
+        let reason = detail.map { "\($0)\n\n" } ?? ""
+        alert.informativeText = "\(reason)背景分流服務仍在運行，但目前未有有效管理員授權，無法自動停止服務。"
+        if model.vpn.backendAvailable {
+            alert.addButton(withTitle: "授權並中斷連線")
+            alert.addButton(withTitle: "直接結束（保留連線）")
+            alert.addButton(withTitle: "取消")
+            NSApp.activate(ignoringOtherApps: true)
+            switch alert.runModal() {
+            case .alertFirstButtonReturn:
+                do {
+                    try await model.vpn.authorization.authorize()
+                    return await terminateWithVPNDisconnect()
+                } catch {
+                    return false
+                }
+            case .alertSecondButtonReturn:
+                return true
+            default:
+                return false
+            }
+        } else {
+            alert.addButton(withTitle: "取消")
+            alert.addButton(withTitle: "直接結束")
+            NSApp.activate(ignoringOtherApps: true)
+            return alert.runModal() == .alertSecondButtonReturn
+        }
+    }
 }
 
 struct RouteBarMenu: View {
@@ -47,13 +106,13 @@ struct RouteBarMenu: View {
         Divider()
         if !model.vpn.hasAuthorization {
             Button(model.vpn.isAuthorizing ? "等待管理員授權…" : "授權本次開啟…") { model.vpn.requestAuthorization() }
-                .disabled(model.vpn.isAuthorizing || !model.vpn.backendAvailable)
+                .disabled(model.vpn.isAuthorizing || model.vpn.isTerminating || !model.vpn.backendAvailable)
         }
         if model.vpn.isActive {
             if model.hasUnappliedChanges {
                 Button("套用白名單變更") { model.applyChanges() }.disabled(model.editingLocked || !model.vpn.hasAuthorization)
             }
-            Button("中斷連線") { model.vpn.disconnect() }.disabled(model.vpn.isPreparing || !model.vpn.hasAuthorization)
+            Button("中斷連線") { model.vpn.disconnect() }.disabled(model.vpn.isPreparing || model.vpn.isTerminating || !model.vpn.hasAuthorization)
         } else {
             Button("連線") { model.connect() }.disabled(!model.canConnect)
         }

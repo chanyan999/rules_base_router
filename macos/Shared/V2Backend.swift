@@ -7,6 +7,9 @@ struct V2ServiceStatus: Decodable {
     let pid: Int
     let detail: String
     let foreground_unknown: Bool?
+    var hasBackgroundServiceLoaded: Bool {
+        loaded && foreground_unknown != true && !detail.contains("foreground")
+    }
 }
 
 struct V2Configuration: Decodable {

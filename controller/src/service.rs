@@ -385,6 +385,24 @@ impl<B: Backend> Manager<B> {
         }
         Ok(())
     }
+    pub fn down_if_loaded(&self) -> Result<bool, String> {
+        let has_engine = fs::read_dir(&self.directory)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|entry| entry.file_name().to_string_lossy().starts_with("sing-box-"));
+        if !self.backend.status()?.loaded
+            && fs::symlink_metadata(&self.plist).is_err()
+            && fs::symlink_metadata(self.directory.join("config.json")).is_err()
+            && fs::symlink_metadata(self.directory.join("state.json")).is_err()
+            && !has_engine
+        {
+            return Ok(false);
+        }
+        self.down()?;
+        Ok(true)
+    }
     pub fn run_foreground(&self, binary: &Path, data: &Value) -> Result<(), String> {
         let operation = self.operation_lock()?;
         if self.backend.status()?.loaded {
@@ -723,6 +741,24 @@ mod tests {
         assert!(!m.directory.join("config.json").exists());
         assert!(!m.plist.exists());
         assert_eq!(*m.backend.calls.borrow(), vec!["stop"]);
+    }
+    #[test]
+    fn down_if_loaded_skips_idle_runtime_and_stops_loaded_or_stale_state() {
+        let dir = crate::runtime::PrivateDir::new(&std::env::temp_dir(), "service-test").unwrap();
+        let idle = manager(&dir.0, false);
+        assert!(!idle.down_if_loaded().unwrap());
+        assert!(!idle.directory.exists());
+        assert!(idle.backend.calls.borrow().is_empty());
+
+        let active = manager(&dir.0, true);
+        drop(active.operation_lock().unwrap());
+        atomic_write(&active.directory.join("config.json"), b"secret", 0o600).unwrap();
+        atomic_write(&active.plist, b"plist", 0o644).unwrap();
+        assert!(active.down_if_loaded().unwrap());
+        assert!(!active.directory.join("config.json").exists());
+        assert!(!active.plist.exists());
+        assert_eq!(*active.backend.calls.borrow(), vec!["stop"]);
+        assert!(!active.down_if_loaded().unwrap());
     }
     #[test]
     fn xml_escapes_paths() {

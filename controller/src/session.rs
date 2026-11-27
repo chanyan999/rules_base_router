@@ -370,6 +370,7 @@ trait Operations {
     fn status(&mut self) -> Result<Value, String>;
     fn apply(&mut self, candidate: &Candidate, reload: bool) -> Result<Value, String>;
     fn down(&mut self) -> Result<Value, String>;
+    fn down_if_loaded(&mut self) -> Result<bool, String>;
     fn logs(&mut self, lines: usize) -> Result<Value, String>;
 }
 struct SystemOperations {
@@ -394,6 +395,9 @@ impl Operations for SystemOperations {
     fn down(&mut self) -> Result<Value, String> {
         self.manager.down()?;
         Ok(json!({"stopped":true}))
+    }
+    fn down_if_loaded(&mut self) -> Result<bool, String> {
+        self.manager.down_if_loaded()
     }
     fn logs(&mut self, lines: usize) -> Result<Value, String> {
         let mut logs = runtime::read_tail(&self.manager.directory.join("service.log"), lines)?;
@@ -629,6 +633,7 @@ pub fn serve(state_path: &Path) -> Result<(), String> {
     };
     runtime::atomic_write(&private.join("ready"), b"1", 0o600)?;
     let mut handshake = Handshake::new();
+    let mut closed = false;
     while state.owner.alive() && handshake.active() {
         match listener.accept() {
             Ok((mut stream, _)) => {
@@ -650,8 +655,9 @@ pub fn serve(state_path: &Path) -> Result<(), String> {
                     handshake.initialized = true;
                 }
                 // Finish any in-flight transactional operation before dropping
-                // the session. The separate launchd VPN service is untouched.
+                // the session. Graceful app termination sends `down` before `close`.
                 if close {
+                    closed = true;
                     break;
                 }
             }
@@ -659,10 +665,20 @@ pub fn serve(state_path: &Path) -> Result<(), String> {
                 thread::sleep(Duration::from_millis(100))
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(_) => return Err("administrator session listener failed".into()),
+            Err(_) => {
+                finish_session(handshake.initialized, closed, &mut operations);
+                return Err("administrator session listener failed".into());
+            }
         }
     }
+    finish_session(handshake.initialized, closed, &mut operations);
     Ok(())
+}
+
+fn finish_session(initialized: bool, closed: bool, operations: &mut impl Operations) {
+    if initialized && !closed {
+        let _ = operations.down_if_loaded();
+    }
 }
 
 #[cfg(test)]
@@ -687,6 +703,10 @@ mod tests {
         fn down(&mut self) -> Result<Value, String> {
             self.calls.push("down".into());
             Ok(json!({"stopped":true}))
+        }
+        fn down_if_loaded(&mut self) -> Result<bool, String> {
+            self.calls.push("down_if_loaded".into());
+            Ok(true)
         }
         fn logs(&mut self, lines: usize) -> Result<Value, String> {
             self.calls.push(format!("logs:{lines}"));
@@ -767,6 +787,15 @@ mod tests {
         assert!(execute(r, ID, &private.0, &mut operations).is_err());
         execute(request("logs"), ID, &private.0, &mut operations).unwrap();
         assert_eq!(operations.calls, ["logs:100"]);
+    }
+    #[test]
+    fn unexpected_owner_exit_stops_vpn_only_after_handshake_without_close() {
+        let mut operations = MockOperations::default();
+        finish_session(false, false, &mut operations);
+        finish_session(true, true, &mut operations);
+        assert!(operations.calls.is_empty());
+        finish_session(true, false, &mut operations);
+        assert_eq!(operations.calls, ["down_if_loaded"]);
     }
     #[test]
     fn malformed_profile_errors_do_not_echo_secrets() {

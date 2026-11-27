@@ -112,7 +112,7 @@ struct RouteBarSettings: View {
                 Label(model.vpn.isActive ? "中斷連線" : "連線", systemImage: "power")
                     .font(.system(size: 13, weight: .semibold)).padding(.horizontal, 10).padding(.vertical, 6)
             }.buttonStyle(.borderedProminent).controlSize(.large)
-                .disabled(model.vpn.isPreparing || model.isBusy || !model.vpn.hasAuthorization || (!model.vpn.isActive && !model.canConnect))
+                .disabled(model.vpn.isPreparing || model.vpn.isTerminating || model.isBusy || !model.vpn.hasAuthorization || (!model.vpn.isActive && !model.canConnect))
         }
     }
     private var whitelist: some View {
@@ -361,11 +361,11 @@ private struct ConnectionSettings: View {
                 }
             }
             settingsCard("本次 App 授權", icon: "lock.shield") {
-                Text("開啟 App 時向 macOS 要求一次管理員授權，不會自動啟動 VPN。授權後連線、斷線、套用規則及讀取日誌不再重複要求密碼。完全結束 App 會結束本次授權；關閉視窗仍會保留選單列 App。")
+                Text("開啟 App 時向 macOS 要求一次管理員授權，不會自動啟動 VPN。授權後連線、斷線、套用規則及讀取日誌不再重複要求密碼。完全結束 App 會自動中斷 VPN 並結束本次授權；關閉視窗仍會保留選單列 App 與現有連線。")
                     .font(.system(size: 12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             settingsCard("背景連線", icon: "power") {
-                Text("關閉視窗或結束 App 後，背景分流服務會繼續運行並於開機載入。要停止 VPN，請按「中斷連線」。停止或服務崩潰時，流量可能恢復直連。")
+                Text("關閉視窗後，RouteBar 會保留在選單列並維持分流連線；按「中斷連線」或完全結束 App 時，會自動停止分流服務並刪除生成的設定檔。停止或服務崩潰時，流量可能恢復直連。")
                     .font(.system(size: 12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
         }.onAppear { via = model.document.dnsVia; server = model.document.dnsServer; strategy = model.document.dnsStrategy }

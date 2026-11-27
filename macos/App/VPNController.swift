@@ -3,6 +3,12 @@ import Foundation
 
 enum VPNServiceState { case disconnected, connecting, connected, disconnecting, unknown }
 
+enum TerminationDisconnectResult {
+    case readyToTerminate
+    case requiresAuthorization
+    case failed(String)
+}
+
 @MainActor
 final class VPNController: ObservableObject {
     @Published private(set) var status: VPNServiceState = .disconnected
@@ -12,18 +18,21 @@ final class VPNController: ObservableObject {
     @Published private(set) var diagnosticMessage = "讀取最近服務日誌，查看程序與目的地；請留意私隱。"
     @Published private(set) var logText = ""
     @Published private(set) var statusDetail = ""
+    @Published private(set) var isTerminating = false
     @Published var lastError: String?
     let authorization = SessionAuthorization.shared
     private var cancellables = Set<AnyCancellable>()
     private var timer: Timer?
     private var isRefreshing = false
+    private var operationTask: Task<Void, Never>?
+    private var operationID: UInt64 = 0
 
     var hasAuthorization: Bool { authorization.authorized }
     var isAuthorizing: Bool { authorization.isAuthorizing }
     var authorizationMessage: String { authorization.message }
     var backendAvailable: Bool { V2Backend.isAvailable }
     var isActive: Bool { serviceLoaded || [.connecting, .connected, .disconnecting].contains(status) }
-    var isLocked: Bool { isPreparing || isActive || status == .unknown }
+    var isLocked: Bool { isPreparing || isTerminating || isActive || status == .unknown }
     var statusTitle: String {
         if isPreparing { return preparationMessage }
         switch status {
@@ -37,14 +46,22 @@ final class VPNController: ObservableObject {
     init() {
         authorization.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &cancellables)
         Task { await refreshStatus() }
-        timer = Timer.scheduledTimer(withTimeInterval: 4, repeats: true) { [weak self] _ in
-            Task { @MainActor in guard let self, !self.isPreparing else { return }; await self.refreshStatus() }
-        }
+        startStatusTimer()
     }
     deinit { timer?.invalidate() }
 
+    private func startStatusTimer() {
+        guard timer == nil else { return }
+        timer = Timer.scheduledTimer(withTimeInterval: 4, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, !self.isPreparing, !self.isTerminating else { return }
+                await self.refreshStatus()
+            }
+        }
+    }
+
     func refreshStatus() async {
-        guard !isRefreshing else { return }
+        guard !isRefreshing, !isTerminating else { return }
         isRefreshing = true
         defer { isRefreshing = false }
         guard backendAvailable else { status = .unknown; statusDetail = "缺少隨附 Rust 控制器或 sing-box 引擎。"; return }
@@ -59,69 +76,135 @@ final class VPNController: ObservableObject {
     }
 
     func authorizeSession() async {
-        guard backendAvailable, !authorization.isAuthorizing else { return }
+        guard backendAvailable, !isTerminating, !authorization.isAuthorizing else { return }
         do { try await authorization.authorize() }
         catch { /* Cancellation stays in the authorization banner; settings remain editable. */ }
-        await refreshStatus()
+        if !isTerminating { await refreshStatus() }
     }
     func requestAuthorization() { Task { await authorizeSession() } }
 
     func connect(document: WhitelistDocument, reload: Bool = false) async {
-        guard !isPreparing, reload ? serviceLoaded : !isActive else { return }
+        guard !isTerminating, !isPreparing, reload ? serviceLoaded : !isActive else { return }
         guard hasAuthorization else { lastError = "請先按「授權本次開啟」；白名單仍可編輯。"; return }
-        isPreparing = true
-        lastError = nil
-        preparationMessage = "驗證並套用白名單…"
-        defer { isPreparing = false; preparationMessage = "" }
-        do {
-            var profiles: [String: String] = [:]
-            var placeholderPaths: [String: String] = [:]
-            for profile in document.profiles {
-                let content: String
-                if let keychainID = profile.keychainID {
-                    content = try KeychainStore.load(keychainID)
-                } else if let path = profile.profilePath {
-                    let file = try FileHandle(forReadingFrom: URL(fileURLWithPath: path))
-                    defer { try? file.close() }
-                    let data = try file.read(upToCount: 131073) ?? Data()
-                    guard data.count <= 131072, let text = String(data: data, encoding: .utf8) else {
-                        throw RouteBarError("VPN 設定檔過大或無法讀取，請重新匯入。")
-                    }
-                    content = text
-                } else { throw RouteBarError("VPN 出口缺少設定檔，請重新匯入。") }
-                guard content.utf8.count <= 131072 else { throw RouteBarError("VPN 設定檔上限為 128 KB。") }
-                profiles[profile.id] = content
-                // The helper ignores caller paths and writes these profile contents
-                // into its own private directory before compiling the configuration.
-                placeholderPaths[profile.id] = "/profiles/" + profile.id + ".conf"
+        operationID &+= 1
+        let currentOp = operationID
+        let task = Task { @MainActor in
+            isPreparing = true
+            lastError = nil
+            preparationMessage = "驗證並套用白名單…"
+            defer { isPreparing = false; preparationMessage = "" }
+            do {
+                var profiles: [String: String] = [:]
+                var placeholderPaths: [String: String] = [:]
+                for profile in document.profiles {
+                    let content: String
+                    if let keychainID = profile.keychainID {
+                        content = try KeychainStore.load(keychainID)
+                    } else if let path = profile.profilePath {
+                        let file = try FileHandle(forReadingFrom: URL(fileURLWithPath: path))
+                        defer { try? file.close() }
+                        let data = try file.read(upToCount: 131073) ?? Data()
+                        guard data.count <= 131072, let text = String(data: data, encoding: .utf8) else {
+                            throw RouteBarError("VPN 設定檔過大或無法讀取，請重新匯入。")
+                        }
+                        content = text
+                    } else { throw RouteBarError("VPN 出口缺少設定檔，請重新匯入。") }
+                    guard content.utf8.count <= 131072 else { throw RouteBarError("VPN 設定檔上限為 128 KB。") }
+                    profiles[profile.id] = content
+                    // The helper ignores caller paths and writes these profile contents
+                    // into its own private directory before compiling the configuration.
+                    placeholderPaths[profile.id] = "/profiles/" + profile.id + ".conf"
+                }
+                guard !isTerminating else { return }
+                status = .connecting
+                let data = try await authorization.request(command: reload ? "reload" : "up",
+                    config: document.engineConfig(profilePaths: placeholderPaths), profiles: profiles)
+                let reply = try JSONDecoder().decode(V2ServiceStatus.self, from: data)
+                if reply.detail.contains("already running") {
+                    throw RouteBarError("分流服務已經運行；目前白名單尚未套用，請按「套用變更」。")
+                }
+                logText = ""
+                diagnosticMessage = "程序狀態唔代表 WireGuard 握手或出口驗證；可讀取日誌查看實際流量。"
+            } catch {
+                if !isTerminating { lastError = error.localizedDescription }
             }
-            status = .connecting
-            let data = try await authorization.request(command: reload ? "reload" : "up",
-                config: document.engineConfig(profilePaths: placeholderPaths), profiles: profiles)
-            let reply = try JSONDecoder().decode(V2ServiceStatus.self, from: data)
-            if reply.detail.contains("already running") {
-                throw RouteBarError("分流服務已經運行；目前白名單尚未套用，請按「套用變更」。")
-            }
-            logText = ""
-            diagnosticMessage = "程序狀態唔代表 WireGuard 握手或出口驗證；可讀取日誌查看實際流量。"
-        } catch { lastError = error.localizedDescription }
-        await refreshStatus()
+            if !isTerminating { await refreshStatus() }
+        }
+        operationTask = task
+        await task.value
+        if operationID == currentOp { operationTask = nil }
     }
 
     func disconnect() {
-        guard !isPreparing else { return }
+        guard !isTerminating, !isPreparing else { return }
         guard hasAuthorization else { lastError = "請先按「授權本次開啟」再停止服務。"; return }
-        lastError = nil
-        isPreparing = true; preparationMessage = "停止分流服務…"; status = .disconnecting
-        Task {
+        operationID &+= 1
+        let currentOp = operationID
+        let task = Task { @MainActor in
+            defer { if self.operationID == currentOp { self.operationTask = nil } }
+            lastError = nil
+            isPreparing = true; preparationMessage = "停止分流服務…"; status = .disconnecting
             defer { isPreparing = false; preparationMessage = "" }
             do { _ = try await authorization.request(command: "down") }
-            catch { lastError = error.localizedDescription }
-            await refreshStatus()
+            catch { if !isTerminating { lastError = error.localizedDescription } }
+            if !isTerminating { await refreshStatus() }
+        }
+        operationTask = task
+    }
+
+    func prepareForTermination() async -> TerminationDisconnectResult {
+        isTerminating = true
+        timer?.invalidate()
+        timer = nil
+        if authorization.isAuthorizing {
+            authorization.invalidate()
+        }
+        if let pending = operationTask {
+            isPreparing = true
+            preparationMessage = "等待目前操作完成並停止服務…"
+            await pending.value
+            isPreparing = false
+            preparationMessage = ""
+        }
+        if hasAuthorization {
+            var shouldStop = serviceLoaded || isActive || status == .unknown
+            if let data = try? await authorization.request(command: "status"),
+               let reply = try? JSONDecoder().decode(V2ServiceStatus.self, from: data) {
+                shouldStop = reply.hasBackgroundServiceLoaded
+            }
+            guard shouldStop else { return .readyToTerminate }
+            isPreparing = true
+            preparationMessage = "結束前中斷 VPN 連線…"
+            status = .disconnecting
+            defer { isPreparing = false; preparationMessage = "" }
+            do {
+                _ = try await authorization.request(command: "down")
+                serviceLoaded = false
+                status = .disconnected
+                statusDetail = "stopped"
+                return .readyToTerminate
+            } catch {
+                return .failed(error.localizedDescription)
+            }
+        } else {
+            var backgroundLoaded = serviceLoaded || status == .connected
+            if backendAvailable,
+               let data = try? await V2Backend.command(["status", "--json"]),
+               let reply = try? JSONDecoder().decode(V2ServiceStatus.self, from: data) {
+                backgroundLoaded = reply.hasBackgroundServiceLoaded
+            }
+            return backgroundLoaded ? .requiresAuthorization : .readyToTerminate
         }
     }
+
+    func resumeAfterCancelledTermination() {
+        isTerminating = false
+        startStatusTimer()
+        Task { await refreshStatus() }
+    }
+
     func refreshDiagnostics() {
-        guard !isPreparing else { return }
+        guard !isTerminating, !isPreparing else { return }
         guard hasAuthorization else { diagnosticMessage = "請先完成本次 App 授權。"; return }
         diagnosticMessage = "讀取服務日誌…"
         Task {

@@ -108,7 +108,7 @@ final class SessionAuthorization: ObservableObject {
         if let pendingEndpoint { closing.append(pendingEndpoint) }
         endpoint = nil; pendingEndpoint = nil; retiredEndpoints = []
         authorized = false; isAuthorizing = false
-        message = "今次授權已結束；背景 VPN 服務保持原有狀態。"
+        message = "今次授權已結束。"
         await Self.closeAll(closing)
     }
 
