@@ -6,7 +6,9 @@ enum WhitelistTests {
         try legacyMigration()
         try missingExitKeepsDrafts()
         try persistenceKeepsEditingState()
-        print("Unified whitelist legacy migration and persistence tests passed")
+        try backwardCompatibleDecodeWithoutGroups()
+        try groupRoutingAndActiveExitDeletion()
+        print("Unified whitelist legacy migration, group routing, active exit deletion and persistence tests passed")
     }
     private static func profile() -> SavedProfile {
         SavedProfile(id: "existing-keychain-id", name: "Japan", summary: ProfileSummary(endpointHost: "jp.example.com", endpointPort: 51820, addresses: ["10.1.0.2/32"], dns: ["1.1.1.1"], mtu: 1400, hasIpv6: false))
@@ -58,5 +60,85 @@ enum WhitelistTests {
         assert(restored.rules[0].match.summary.contains("只限"))
         assert(!String(data: encoded, encoding: .utf8)!.contains("private_key"))
         assert(restored.preferredExit?.id == "japan")
+    }
+
+    private static func backwardCompatibleDecodeWithoutGroups() throws {
+        let oldJSON = Data(#"""
+        {
+          "profiles": [{"id": "jp", "name": "Japan", "profilePath": "/profiles/jp.conf", "endpoint": "jp.example.com"}],
+          "rules": [{"id": "r1", "name": "Chrome", "enabled": true, "via": "jp", "match": {"apps": ["/Applications/Google Chrome.app"], "process_names": [], "domains": [], "domain_suffixes": [], "ip_cidrs": []}}],
+          "dnsVia": "jp",
+          "dnsStrategy": "auto",
+          "dnsServer": "",
+          "defaultVia": "direct",
+          "preferredExitID": "jp"
+        }
+        """#.utf8)
+        let decoded = try JSONDecoder().decode(WhitelistDocument.self, from: oldJSON)
+        assert(decoded.groups.isEmpty)
+        assert(decoded.rules.count == 1 && decoded.rules[0].groupID == nil)
+        assert(decoded.effectiveVia(for: decoded.rules[0]) == "jp")
+        assert(decoded.usesAnyVPNExit)
+    }
+
+    private static func groupRoutingAndActiveExitDeletion() throws {
+        var doc = WhitelistDocument(
+            profiles: [
+                VPNExit(id: "jp", name: "Japan", profilePath: "/profiles/jp.conf"),
+                VPNExit(id: "us", name: "USA", profilePath: "/profiles/us.conf")
+            ],
+            groups: [
+                RuleGroup(id: "g_work", name: "Work", via: "jp"),
+                RuleGroup(id: "g_ai", name: "AI", via: "us")
+            ],
+            rules: [
+                WhitelistRule(id: "r1", name: "Slack", enabled: true, via: "direct", groupID: "g_work", match: WhitelistMatch(apps: ["/Applications/Slack.app"])),
+                WhitelistRule(id: "r2", name: "Portal", enabled: true, via: "jp", groupID: "g_work", match: WhitelistMatch(domainSuffixes: ["corp.example"])),
+                WhitelistRule(id: "r3", name: "Claude", enabled: true, via: "direct", groupID: "g_ai", match: WhitelistMatch(domainSuffixes: ["claude.ai"])),
+                WhitelistRule(id: "r4", name: "StandaloneJP", enabled: true, via: "jp", groupID: nil, match: WhitelistMatch(apps: ["/Applications/Safari.app"]))
+            ],
+            dnsVia: "jp",
+            dnsStrategy: "auto",
+            dnsServer: "",
+            defaultVia: "jp",
+            preferredExitID: "jp"
+        )
+
+        // Grouped items use group.via; standalone items use rule.via.
+        let initialRules = (doc.engineConfig()["routing"] as! [String: Any])["rules"] as! [[String: Any]]
+        assert(initialRules.map { $0["via"] as! String } == ["jp", "jp", "us", "jp"])
+
+        // Switching a group's config updates all members in that group at once.
+        doc.groups[0].via = "us"
+        let switchedRules = (doc.engineConfig()["routing"] as! [String: Any])["rules"] as! [[String: Any]]
+        assert(switchedRules.map { $0["via"] as! String } == ["us", "us", "us", "jp"])
+        doc.groups[0].via = "jp"
+
+        // Deleting an in-use VPN exit switches affected groups, standalone rules, defaultVia, and dnsVia to direct.
+        doc.removeVPNExit("jp")
+        assert(doc.profiles.map(\.id) == ["us"])
+        assert(doc.preferredExitID == "us")
+        assert(doc.groups[0].via == "direct")
+        assert(doc.groups[1].via == "us")
+        assert(doc.rules[1].via == "direct") // underlying fallback also sanitized
+        assert(doc.rules[3].via == "direct") // standalone rule jumped to direct
+        assert(doc.defaultVia == "direct" && doc.dnsVia == "direct")
+        assert(doc.usesAnyVPNExit) // "us" is still used by g_ai
+
+        let afterFirstDelete = (doc.engineConfig()["routing"] as! [String: Any])["rules"] as! [[String: Any]]
+        assert(afterFirstDelete.map { $0["via"] as! String } == ["direct", "direct", "us", "direct"])
+
+        // Deleting the last remaining active VPN exit leaves all groups and rules on direct.
+        doc.removeVPNExit("us")
+        assert(doc.profiles.isEmpty && doc.preferredExitID.isEmpty)
+        assert(!doc.usesAnyVPNExit)
+        let afterAllDeleted = (doc.engineConfig()["routing"] as! [String: Any])["rules"] as! [[String: Any]]
+        assert(afterAllDeleted.allSatisfy { ($0["via"] as? String) == "direct" })
+
+        // Deleting a group preserves its member rules as standalone rules.
+        doc.removeGroup("g_work")
+        assert(doc.groups.map(\.id) == ["g_ai"])
+        assert(doc.rules[0].groupID == nil && doc.rules[1].groupID == nil)
+        assert(doc.rules.count == 4)
     }
 }

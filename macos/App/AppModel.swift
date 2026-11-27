@@ -3,6 +3,14 @@ import Combine
 import Foundation
 import UniformTypeIdentifiers
 
+enum SettingsSection: Int {
+    case whitelist = 0
+    case groups = 1
+    case exits = 2
+    case connection = 3
+    case activity = 4
+}
+
 @MainActor
 final class AppModel: ObservableObject {
     @Published private(set) var document = WhitelistDocument()
@@ -47,15 +55,85 @@ final class AppModel: ObservableObject {
     var editingLocked: Bool { isBusy || vpn.isPreparing || vpn.isTerminating }
     var canConnect: Bool {
         guard !editingLocked, vpn.backendAvailable, vpn.hasAuthorization, !vpn.isActive, vpn.status != .unknown else { return false }
-        let selected = Set(document.rules.filter(\.enabled).map(\.via) + [document.defaultVia])
-        return document.profiles.contains { profile in
-            selected.contains(profile.id) && (!(profile.profilePath ?? "").isEmpty || !(profile.keychainID ?? "").isEmpty)
+        return document.usesAnyVPNExit
+    }
+
+    func openSettings(_ section: SettingsSection = .whitelist) {
+        selectedSection = section.rawValue
+        SettingsWindowPresenter.shared.show(model: self)
+    }
+
+    @discardableResult
+    func saveGroup(_ group: RuleGroup, memberRuleIDs: Set<String>? = nil, newAppPaths: [String] = []) async -> Bool {
+        guard !editingLocked else { return false }
+        let trimmed = group.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { self.error = "請輸入群組名稱。"; return false }
+        isBusy = true
+        defer { isBusy = false }
+        var updatedGroup = group
+        updatedGroup.name = trimmed
+        var next = document
+        if let index = next.groups.firstIndex(where: { $0.id == updatedGroup.id }) {
+            next.groups[index] = updatedGroup
+        } else {
+            next.groups.append(updatedGroup)
+        }
+        var targetRuleIDs = memberRuleIDs ?? Set(next.rules.filter { $0.groupID == updatedGroup.id }.map(\.id))
+        for rawPath in newAppPaths {
+            let resolved = URL(fileURLWithPath: rawPath).resolvingSymlinksInPath()
+            if let existingIndex = next.rules.firstIndex(where: { $0.match.apps == [resolved.path] && !$0.match.hasDestinations && $0.match.processNames.isEmpty }) {
+                targetRuleIDs.insert(next.rules[existingIndex].id)
+            } else {
+                let name = (Bundle(url: resolved)?.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String) ?? resolved.deletingPathExtension().lastPathComponent
+                let newRule = WhitelistRule(name: Self.uniqueName(name, existing: next.rules.map(\.name)), via: "direct", groupID: updatedGroup.id, match: WhitelistMatch(apps: [resolved.path]))
+                next.rules.append(newRule)
+                targetRuleIDs.insert(newRule.id)
+            }
+        }
+        if memberRuleIDs != nil || !newAppPaths.isEmpty {
+            for index in next.rules.indices {
+                if targetRuleIDs.contains(next.rules[index].id) {
+                    next.rules[index].groupID = updatedGroup.id
+                } else if next.rules[index].groupID == updatedGroup.id {
+                    next.rules[index].groupID = nil
+                }
+            }
+        }
+        do { try persist(try await validated(next)); return true }
+        catch { self.error = error.localizedDescription; return false }
+    }
+
+    func setGroupVia(_ id: String, via: String) {
+        change { value in
+            if let index = value.groups.firstIndex(where: { $0.id == id }) {
+                value.groups[index].via = via
+            }
         }
     }
 
-    func openSettings(_ section: Int = 0) {
-        selectedSection = section
-        SettingsWindowPresenter.shared.show(model: self)
+    func renameGroup(_ id: String, name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { error = "請輸入群組名稱。"; return }
+        change { value in
+            if let index = value.groups.firstIndex(where: { $0.id == id }) {
+                value.groups[index].name = trimmed
+            }
+        }
+    }
+
+    func removeGroup(_ id: String) {
+        change { $0.removeGroup(id) }
+    }
+
+    func setRuleGroup(_ ruleID: String, groupID: String?) {
+        let normalized = (groupID?.isEmpty == true) ? nil : groupID
+        change { value in
+            guard let index = value.rules.firstIndex(where: { $0.id == ruleID }) else { return }
+            value.rules[index].groupID = normalized
+            if normalized == nil && !value.isKnownVia(value.rules[index].via) {
+                value.rules[index].via = "direct"
+            }
+        }
     }
 
     @discardableResult
@@ -92,12 +170,13 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func addApplications() {
+    func addApplications(toGroup groupID: String? = nil) {
         guard !editingLocked else { return }
-        guard let exit = document.preferredExit else { selectedSection = 1; error = "請先加入一個 VPN 出口。"; return }
+        if let groupID, !document.groups.contains(where: { $0.id == groupID }) { return }
+        let defaultVia = groupID == nil ? (document.preferredExit?.id ?? "direct") : "direct"
         let panel = NSOpenPanel()
-        panel.title = "加入白名單"
-        panel.message = "選擇需要經 VPN 嘅 App；bundle 入面嘅 executable 同 helper 會一併匹配。"
+        panel.title = groupID == nil ? "加入白名單" : "加入 App 到群組"
+        panel.message = "選擇需要分流嘅 App；bundle 入面嘅 executable 同 helper 會一併匹配。"
         panel.allowedContentTypes = [.applicationBundle]
         panel.canChooseFiles = true; panel.canChooseDirectories = false; panel.allowsMultipleSelection = true
         panel.directoryURL = URL(fileURLWithPath: "/Applications"); panel.prompt = "加入"
@@ -106,9 +185,14 @@ final class AppModel: ObservableObject {
         change { value in
             for url in urls {
                 let resolved = url.resolvingSymlinksInPath()
-                if value.rules.contains(where: { $0.match.apps == [resolved.path] && !$0.match.hasDestinations && $0.match.processNames.isEmpty && $0.via == exit.id }) { continue }
+                if let groupID,
+                   let existingIndex = value.rules.firstIndex(where: { $0.match.apps == [resolved.path] && !$0.match.hasDestinations && $0.match.processNames.isEmpty }) {
+                    value.rules[existingIndex].groupID = groupID
+                    continue
+                }
+                if value.rules.contains(where: { $0.match.apps == [resolved.path] && !$0.match.hasDestinations && $0.match.processNames.isEmpty && $0.groupID == groupID && $0.via == defaultVia }) { continue }
                 let name = (Bundle(url: resolved)?.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String) ?? resolved.deletingPathExtension().lastPathComponent
-                value.rules.append(WhitelistRule(name: Self.uniqueName(name, existing: value.rules.map(\.name)), via: exit.id, match: WhitelistMatch(apps: [resolved.path])))
+                value.rules.append(WhitelistRule(name: Self.uniqueName(name, existing: value.rules.map(\.name)), via: defaultVia, groupID: groupID, match: WhitelistMatch(apps: [resolved.path])))
             }
         }
     }
@@ -144,7 +228,9 @@ final class AppModel: ObservableObject {
                 }.value
                 createdKey = result.keychainID
                 var next = document; next.profiles.append(result)
-                if next.preferredExitID.isEmpty { next.preferredExitID = result.id }
+                if next.preferredExitID.isEmpty || !next.profiles.contains(where: { $0.id == next.preferredExitID }) {
+                    next.preferredExitID = result.id
+                }
                 try persist(try await validated(next))
             } catch {
                 if let createdKey { try? KeychainStore.delete(createdKey) }
@@ -155,20 +241,26 @@ final class AppModel: ObservableObject {
 
     func removeProfile(_ id: String) {
         guard !editingLocked, let profile = document.profiles.first(where: { $0.id == id }) else { return }
-        guard !document.rules.contains(where: { $0.via == id }), document.defaultVia != id, document.dnsVia != id else {
-            error = "呢個出口仍然被規則、預設出口或 DNS 使用。請先更改相關設定。"; return
-        }
         isBusy = true
         Task {
             defer { isBusy = false }
             do {
-                var next = document; next.profiles.removeAll { $0.id == id }
-                if next.preferredExitID == id { next.preferredExitID = next.profiles.first?.id ?? "" }
+                var next = document
+                next.removeVPNExit(id)
                 let checked = try await validated(next)
                 let previous = document
                 try persist(checked)
                 do { if let key = profile.keychainID { try KeychainStore.delete(key) } }
                 catch { try persist(previous); throw error }
+                if vpn.serviceLoaded && vpn.hasAuthorization {
+                    if checked.usesAnyVPNExit {
+                        await vpn.connect(document: checked, reload: true)
+                        if vpn.lastError == nil && vpn.serviceLoaded { markApplied(checked) }
+                    } else {
+                        await vpn.disconnectAsync()
+                        if vpn.lastError == nil && !vpn.serviceLoaded { markApplied(checked) }
+                    }
+                }
             } catch { self.error = error.localizedDescription }
         }
     }
@@ -249,24 +341,43 @@ final class AppModel: ObservableObject {
     }
     private func updateDirtyState() { hasUnappliedChanges = appliedDocument != document }
 
-    /// Inspect the complete document including disabled rules, without loading
+    /// Inspect the complete document including groups and disabled rules, without loading
     /// any private key or starting the engine. Keychain profiles use placeholders.
     private func validated(_ value: WhitelistDocument) async throws -> WhitelistDocument {
         guard Set(value.profiles.map(\.id)).count == value.profiles.count else { throw RouteBarError("VPN 出口識別碼重複。") }
+        guard Set(value.groups.map(\.id)).count == value.groups.count else { throw RouteBarError("群組識別碼重複。") }
         guard Set(value.rules.map(\.id)).count == value.rules.count else { throw RouteBarError("規則識別碼重複。") }
+        var normalized = value
+        var seenGroupNames = Set<String>()
+        for index in normalized.groups.indices {
+            let trimmed = normalized.groups[index].name.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { throw RouteBarError("請輸入群組名稱。") }
+            guard seenGroupNames.insert(trimmed).inserted else { throw RouteBarError("群組名稱「\(trimmed)」重複。") }
+            guard normalized.isKnownVia(normalized.groups[index].via) else { throw RouteBarError("群組使用了未知的 VPN 出口。") }
+            normalized.groups[index].name = trimmed
+        }
+        let validGroupIDs = Set(normalized.groups.map(\.id))
+        for rule in normalized.rules {
+            if let groupID = rule.groupID, !validGroupIDs.contains(groupID) {
+                throw RouteBarError("規則指定了不存在的群組。")
+            }
+            guard normalized.isKnownVia(rule.via) else {
+                throw RouteBarError("規則指定了未知的 VPN 出口。")
+            }
+        }
         let directory = try V2Backend.secureDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
         var paths: [String: String] = [:]
-        for profile in value.profiles {
+        for profile in normalized.profiles {
             if profile.keychainID != nil { paths[profile.id] = directory.appendingPathComponent(profile.id + ".conf").path }
         }
-        var everyRule = value
+        var everyRule = normalized
         for index in everyRule.rules.indices { everyRule.rules[index].enabled = true }
         let url = directory.appendingPathComponent("config.json")
         try V2Backend.secureWrite(try JSONSerialization.data(withJSONObject: everyRule.engineConfig(profilePaths: paths), options: [.sortedKeys]), to: url)
         let data = try await V2Backend.command(["config-inspect", "-c", url.path, "--json"])
         let parsed = try JSONDecoder().decode(V2Configuration.self, from: data)
-        var result = value
+        var result = normalized
         for index in result.rules.indices {
             result.rules[index].name = parsed.routing.rules[index].name
             result.rules[index].match = Self.match(from: parsed.routing.rules[index].match)

@@ -8,6 +8,12 @@ struct VPNExit: Codable, Identifiable, Equatable {
     var endpoint: String = ""
 }
 
+struct RuleGroup: Codable, Identifiable, Equatable {
+    var id: String = "group_" + UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
+    var name: String = "新群組"
+    var via: String = "direct"
+}
+
 struct WhitelistMatch: Codable, Equatable {
     var apps: [String] = []
     var processNames: [String] = []
@@ -42,11 +48,13 @@ struct WhitelistRule: Codable, Identifiable, Equatable {
     var name: String = "新規則"
     var enabled: Bool = true
     var via: String = "direct"
+    var groupID: String? = nil
     var match: WhitelistMatch = WhitelistMatch()
 }
 
 struct WhitelistDocument: Codable, Equatable {
     var profiles: [VPNExit] = []
+    var groups: [RuleGroup] = []
     var rules: [WhitelistRule] = []
     var dnsVia: String = "direct"
     var dnsStrategy: String = "auto"
@@ -54,19 +62,93 @@ struct WhitelistDocument: Codable, Equatable {
     var defaultVia: String = "direct"
     var preferredExitID: String = ""
 
+    enum CodingKeys: String, CodingKey {
+        case profiles, groups, rules, dnsVia, dnsStrategy, dnsServer, defaultVia, preferredExitID
+    }
+
+    init(
+        profiles: [VPNExit] = [],
+        groups: [RuleGroup] = [],
+        rules: [WhitelistRule] = [],
+        dnsVia: String = "direct",
+        dnsStrategy: String = "auto",
+        dnsServer: String = "",
+        defaultVia: String = "direct",
+        preferredExitID: String = ""
+    ) {
+        self.profiles = profiles
+        self.groups = groups
+        self.rules = rules
+        self.dnsVia = dnsVia
+        self.dnsStrategy = dnsStrategy
+        self.dnsServer = dnsServer
+        self.defaultVia = defaultVia
+        self.preferredExitID = preferredExitID
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        profiles = try c.decodeIfPresent([VPNExit].self, forKey: .profiles) ?? []
+        groups = try c.decodeIfPresent([RuleGroup].self, forKey: .groups) ?? []
+        rules = try c.decodeIfPresent([WhitelistRule].self, forKey: .rules) ?? []
+        dnsVia = try c.decodeIfPresent(String.self, forKey: .dnsVia) ?? "direct"
+        dnsStrategy = try c.decodeIfPresent(String.self, forKey: .dnsStrategy) ?? "auto"
+        dnsServer = try c.decodeIfPresent(String.self, forKey: .dnsServer) ?? ""
+        defaultVia = try c.decodeIfPresent(String.self, forKey: .defaultVia) ?? "direct"
+        preferredExitID = try c.decodeIfPresent(String.self, forKey: .preferredExitID) ?? ""
+    }
+
     var enabledRuleCount: Int { rules.filter(\.enabled).count }
     var preferredExit: VPNExit? { profiles.first { $0.id == preferredExitID } ?? profiles.first }
+    func isKnownVia(_ id: String) -> Bool { id == "direct" || profiles.contains { $0.id == id } }
     func exitName(_ id: String) -> String { id == "direct" ? "直連" : profiles.first { $0.id == id }?.name ?? id }
+    func group(for rule: WhitelistRule) -> RuleGroup? {
+        guard let groupID = rule.groupID else { return nil }
+        return groups.first { $0.id == groupID }
+    }
+    func effectiveVia(for rule: WhitelistRule) -> String {
+        if let group = group(for: rule) { return group.via }
+        return rule.via
+    }
+    var usesAnyVPNExit: Bool {
+        let selected = Set(rules.filter(\.enabled).map { effectiveVia(for: $0) } + [defaultVia, dnsVia])
+        return profiles.contains { profile in
+            selected.contains(profile.id) && (!(profile.profilePath ?? "").isEmpty || !(profile.keychainID ?? "").isEmpty)
+        }
+    }
+
+    mutating func removeVPNExit(_ id: String) {
+        profiles.removeAll { $0.id == id }
+        for index in groups.indices where groups[index].via == id {
+            groups[index].via = "direct"
+        }
+        for index in rules.indices where rules[index].via == id {
+            rules[index].via = "direct"
+        }
+        if defaultVia == id { defaultVia = "direct" }
+        if dnsVia == id { dnsVia = "direct" }
+        if preferredExitID == id { preferredExitID = profiles.first?.id ?? "" }
+    }
+
+    mutating func removeGroup(_ id: String) {
+        groups.removeAll { $0.id == id }
+        for index in rules.indices where rules[index].groupID == id {
+            rules[index].groupID = nil
+            if !isKnownVia(rules[index].via) {
+                rules[index].via = "direct"
+            }
+        }
+    }
 
     /// Rules stay ordered. App selectors are OR, destinations are OR, and the
-    /// two groups remain AND. Only the per-rule enabled switch filters rules.
+    /// two groups remain AND. Grouped rules inherit their group's exit (`via`).
     func engineConfig(profilePaths: [String: String] = [:]) -> [String: Any] {
         var vpns: [String: Any] = [:]
         for profile in profiles {
             vpns[profile.id] = ["wireguard_config": profilePaths[profile.id] ?? profile.profilePath ?? ""]
         }
         let activeRules: [[String: Any]] = rules.filter(\.enabled).map {
-            ["name": $0.name, "match": $0.match.engineMatch, "via": $0.via]
+            ["name": $0.name, "match": $0.match.engineMatch, "via": effectiveVia(for: $0)]
         }
         return ["version": 1, "vpns": vpns,
                 "dns": ["via": dnsVia, "strategy": dnsStrategy, "server": dnsServer],

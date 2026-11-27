@@ -9,7 +9,8 @@ The application is called **RouteBar**. It combines a SwiftUI interface, a Rust 
 ## Features
 
 - One whitelist interface for apps, domains, domain suffixes, process names and IP ranges.
-- Ordered, first-match routing rules with multiple WireGuard exits.
+- Dedicated Groups page: grouped items share their group's VPN exit, while ungrouped items select exits individually.
+- Ordered, first-match routing rules with multiple WireGuard exits; deleting an exit in use automatically switches affected groups and rules to direct.
 - Combined conditions: send only a selected app's connections to selected websites through a VPN.
 - Independent DNS server, exit and address-family settings.
 - Administrator authorization when opening the app; connection, reload, disconnect and log operations reuse that app session.

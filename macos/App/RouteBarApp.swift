@@ -117,9 +117,10 @@ struct RouteBarMenu: View {
             Button("連線") { model.connect() }.disabled(!model.canConnect)
         }
         Divider()
-        Button("開啟白名單…") { model.openSettings() }.keyboardShortcut(",")
-        Button("VPN 出口…") { model.openSettings(1) }
-        Button("活動記錄…") { model.openSettings(3) }
+        Button("開啟白名單…") { model.openSettings(.whitelist) }.keyboardShortcut(",")
+        Button("群組…") { model.openSettings(.groups) }
+        Button("VPN 出口…") { model.openSettings(.exits) }
+        Button("活動記錄…") { model.openSettings(.activity) }
         Divider()
         Button("結束 RouteBar") { NSApp.terminate(nil) }.keyboardShortcut("q")
     }

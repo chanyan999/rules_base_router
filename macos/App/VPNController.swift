@@ -136,6 +136,10 @@ final class VPNController: ObservableObject {
     }
 
     func disconnect() {
+        Task { await disconnectAsync() }
+    }
+
+    func disconnectAsync() async {
         guard !isTerminating, !isPreparing else { return }
         guard hasAuthorization else { lastError = "請先按「授權本次開啟」再停止服務。"; return }
         operationID &+= 1
@@ -150,6 +154,7 @@ final class VPNController: ObservableObject {
             if !isTerminating { await refreshStatus() }
         }
         operationTask = task
+        await task.value
     }
 
     func prepareForTermination() async -> TerminationDisconnectResult {
